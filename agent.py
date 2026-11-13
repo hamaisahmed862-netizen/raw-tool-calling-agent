@@ -15,7 +15,8 @@ CMD_TIMEOUT = 10  # seconds a command may run in the sandbox
 
 # Context-window control
 STREAM_LIMIT = 2000        # max characters kept from stdout, and from stderr
-MAX_CONTEXT_CHARS = int(os.environ.get("MAX_CONTEXT_CHARS", "12000"))
+MAX_CONTEXT_TOKENS = int(os.environ.get("MAX_CONTEXT_TOKENS", "4000"))
+CHARS_PER_TOKEN = 4        # rough estimate, used only for text the API has not counted yet
 KEEP_RECENT_TOOL_OUTPUTS = 2  # newest tool outputs that are never shrunk
 
 TOOLS = [
@@ -63,18 +64,38 @@ def truncate(text, limit=STREAM_LIMIT):
 
 
 def context_size(messages):
+    """Size of the history in characters."""
     return sum(len(json.dumps(m, default=str)) for m in messages)
+
+
+def estimate_tokens(messages, last_tokens=None, last_chars=0):
+    """Best estimate of how many tokens the next request will use.
+
+    If the API told us the real prompt size for the previous call (last_tokens,
+    measured when the history was last_chars long), start from that and add an
+    estimate only for what has changed since. Otherwise estimate from characters.
+    """
+    chars = context_size(messages)
+    if last_tokens is None:
+        return chars // CHARS_PER_TOKEN
+    return max(0, last_tokens + (chars - last_chars) // CHARS_PER_TOKEN)
 
 
 SHRINK_TO = 300         # old long tool outputs are cut down to about this many characters
 SHRINK_THRESHOLD = 450  # tool outputs shorter than this are never touched
 
 
-def shrink_history(messages):
-    """If the history is too big, trim OLD and LONG tool outputs (keep head and tail)."""
-    before = context_size(messages)
-    if before <= MAX_CONTEXT_CHARS:
-        return
+def shrink_history(messages, tokens=None):
+    """If the history is over the token budget, trim OLD and LONG tool outputs.
+
+    tokens: current token count or estimate; computed from characters if not given.
+    Returns how many tool outputs were trimmed.
+    """
+    if tokens is None:
+        tokens = estimate_tokens(messages)
+    if tokens <= MAX_CONTEXT_TOKENS:
+        return 0
+    chars_before = context_size(messages)
     tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
     old = tool_idx[: max(0, len(tool_idx) - KEEP_RECENT_TOOL_OUTPUTS)]
     shrunk = 0
@@ -85,7 +106,11 @@ def shrink_history(messages):
         messages[i]["content"] = truncate(content, SHRINK_TO)
         shrunk += 1
     if shrunk:
-        print(f"[context] trimmed {shrunk} old tool output(s): {before} -> {context_size(messages)} chars")
+        print(
+            f"[context] ~{tokens} tokens is over the {MAX_CONTEXT_TOKENS} budget: "
+            f"trimmed {shrunk} old tool output(s) ({chars_before} -> {context_size(messages)} chars)"
+        )
+    return shrunk
 
 
 # ---------- tools ----------
@@ -145,6 +170,7 @@ def execute_tool(name, raw_args):
 # ---------- LLM ----------
 
 def call_llm(messages):
+    """Returns (message, usage). usage is the token counts the API reports, or {}."""
     last_error = None
     for attempt in range(1, 4):
         try:
@@ -160,7 +186,8 @@ def call_llm(messages):
                 timeout=60,
             )
             if response.ok:
-                return response.json()["choices"][0]["message"]
+                data = response.json()
+                return data["choices"][0]["message"], data.get("usage") or {}
             last_error = f"{response.status_code} {response.text}"
         except requests.RequestException as e:
             last_error = str(e)
@@ -187,21 +214,45 @@ def system_prompt():
 
 
 def run_agent(task):
+    """Runs the loop. Returns (final_answer, token_totals)."""
     messages = [
         {"role": "system", "content": system_prompt()},
         {"role": "user", "content": task},
     ]
+    totals = {"prompt": 0, "completion": 0, "calls": 0, "reported": 0}
+    last_tokens = None  # real prompt size the API reported for the previous call
+    last_chars = 0      # how long the history was (in characters) at that call
+
     for step in range(1, MAX_STEPS + 1):
-        shrink_history(messages)
-        msg = call_llm(messages)
+        shrink_history(messages, estimate_tokens(messages, last_tokens, last_chars))
+        msg, usage = call_llm(messages)
+        last_chars = context_size(messages)  # size of what was just sent
+        totals["calls"] += 1
+
+        prompt_t = usage.get("prompt_tokens")
+        completion_t = usage.get("completion_tokens") or 0
+        if prompt_t is not None:
+            last_tokens = prompt_t
+            totals["prompt"] += prompt_t
+            totals["completion"] += completion_t
+            totals["reported"] += 1
+            run_total = totals["prompt"] + totals["completion"]
+            print(
+                f"\n[tokens] call {step}: prompt={prompt_t} completion={completion_t} "
+                f"| run total={run_total}"
+            )
+        else:
+            last_tokens = None  # fall back to the character estimate
+            print(f"\n[tokens] call {step}: the API did not report usage")
+
         messages.append(msg)
         calls = msg.get("tool_calls")
         if not calls:
-            return msg.get("content") or "(no answer)"
+            return msg.get("content") or "(no answer)", totals
         for call in calls:
             name = call["function"]["name"]
             raw_args = call["function"]["arguments"]
-            print(f"\n[step {step}] tool call: {name} {raw_args[:200]}")
+            print(f"[step {step}] tool call: {name} {raw_args[:200]}")
             result = execute_tool(name, raw_args)
             if len(result) > 500:
                 preview = result[:200] + "\n   ...(console preview shortened)...\n" + result[-200:]
@@ -209,11 +260,26 @@ def run_agent(task):
                 preview = result
             print(f"[step {step}] result ({len(result)} chars sent to the model):\n{preview}")
             if "characters omitted" in result:
-                print(f"[context] large output was truncated before reaching the model")
+                print("[context] large output was truncated before reaching the model")
             messages.append(
                 {"role": "tool", "tool_call_id": call["id"], "content": result}
             )
-    return "Stopped: reached MAX_STEPS."
+    return "Stopped: reached MAX_STEPS.", totals
+
+
+def print_token_summary(totals):
+    if totals["reported"] == 0:
+        print("\n[tokens] the API reported no usage, so there is no token total")
+        return
+    used = totals["prompt"] + totals["completion"]
+    note = ""
+    if totals["reported"] < totals["calls"]:
+        note = f" (usage missing for {totals['calls'] - totals['reported']} call(s))"
+    print(
+        f"\n[tokens] run total: {used} "
+        f"(prompt {totals['prompt']} + completion {totals['completion']}) "
+        f"across {totals['calls']} LLM call(s){note}"
+    )
 
 
 if __name__ == "__main__":
@@ -222,4 +288,6 @@ if __name__ == "__main__":
         "run it, and tell me the count."
     )
     print("Backend:", sandbox.BACKEND)
-    print("\nFINAL ANSWER:", run_agent(task))
+    answer, totals = run_agent(task)
+    print("\nFINAL ANSWER:", answer)
+    print_token_summary(totals)

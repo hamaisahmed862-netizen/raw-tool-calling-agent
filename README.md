@@ -42,8 +42,12 @@ task -> [agent loop] <-> LLM (tool-calling API over plain HTTP)
 
 - `truncate()` keeps the head and tail of long stdout/stderr and replaces the
   middle with `[... N characters omitted ...]`.
-- `shrink_history()` trims old, long tool outputs when the history exceeds
-  `MAX_CONTEXT_CHARS`. Short outputs and the newest outputs are left alone.
+- `shrink_history()` trims old, long tool outputs when the history exceeds the
+  token budget `MAX_CONTEXT_TOKENS` (default 4000). Short outputs and the newest
+  outputs are left alone.
+- Token counts come from the `usage` field the API returns after each call. The
+  agent prints them per call and as a run total. For text added since the last
+  call, it estimates about 4 characters per token.
 
 ### Sandbox backends (`sandbox.py`)
 
@@ -71,6 +75,7 @@ Get a key at https://console.groq.com. Never commit your key.
 
 Optional: `$env:GROQ_MODEL="model_name"` to change the model
 (default: `openai/gpt-oss-120b`; it must support tool calling).
+Optional: `$env:MAX_CONTEXT_TOKENS="3000"` to change the history token budget.
 
 ## Run
 
@@ -92,18 +97,21 @@ python agent.py "Write stats.py that sums [3, 'abc', 5] using sum(), run it, and
 
 ```
 python test_sandbox.py    # success, non-zero exit, stderr, timeout
-python test_context.py    # truncation and history trimming
+python test_context.py    # truncation, token estimate and history trimming
+python test_tokens.py     # token accounting, using a fake API (spends no tokens)
 ```
 
 ## Files
 
 - `agent.py`: the loop, tools, LLM call, context control
 - `sandbox.py`: Docker and subprocess backends
-- `test_sandbox.py`, `test_context.py`: checks for the sandbox and context code
+- `test_sandbox.py`, `test_context.py`, `test_tokens.py`: checks for the sandbox,
+  context control and token accounting
 
 ## Known limits
 
-- Context size is measured in characters, not tokens (an approximation).
+- Text added since the last API call is counted by estimate, not exactly. If an API
+  does not return `usage`, the agent falls back to estimating from characters.
 - `write_file` contents inside assistant messages are not shrunk.
 - Output is held in memory before truncation; the timeout bounds how large it gets.
 - Model behaviour varies between runs.
